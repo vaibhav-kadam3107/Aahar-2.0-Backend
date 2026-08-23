@@ -2,7 +2,7 @@ export default async function (req: Request): Promise<Response> {
   const corsHeaders = {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Mock-Response, X-Mock-Variant',
   };
 
   if (req.method === 'OPTIONS') {
@@ -17,7 +17,6 @@ export default async function (req: Request): Promise<Response> {
   }
 
   try {
-    // 1. Session Validation
     const authHeader = req.headers.get('Authorization');
     if (!authHeader) {
       return new Response(
@@ -56,7 +55,6 @@ export default async function (req: Request): Promise<Response> {
       );
     }
 
-    // Parse request body
     const body = await req.json().catch(() => ({}));
     const { message } = body;
 
@@ -73,7 +71,6 @@ export default async function (req: Request): Promise<Response> {
       );
     }
 
-    // 2. COACH CONTEXT MINIMIZATION
     const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
     const fetchMealsRes = await fetch(
       `${baseUrl}/api/database/records/meals?user_id=eq.${userId}&created_at=gte.${sevenDaysAgo}`,
@@ -90,11 +87,7 @@ export default async function (req: Request): Promise<Response> {
 
     const pastMeals = await fetchMealsRes.json();
 
-    let totalCals = 0;
-    let totalProtein = 0;
-    let totalCarbs = 0;
-    let totalFat = 0;
-    let totalFiber = 0;
+    let totalCals = 0, totalProtein = 0, totalCarbs = 0, totalFat = 0, totalFiber = 0;
     const mealTypes: Record<string, number> = {};
 
     pastMeals?.forEach((m: any) => {
@@ -103,9 +96,7 @@ export default async function (req: Request): Promise<Response> {
       totalCarbs += Number(m.total_carbohydrates || 0);
       totalFat += Number(m.total_fat || 0);
       totalFiber += Number(m.total_fiber || 0);
-      if (m.meal_type) {
-        mealTypes[m.meal_type] = (mealTypes[m.meal_type] || 0) + 1;
-      }
+      if (m.meal_type) mealTypes[m.meal_type] = (mealTypes[m.meal_type] || 0) + 1;
     });
 
     const avgCals = pastMeals?.length ? Math.round(totalCals / 7) : 0;
@@ -114,13 +105,9 @@ export default async function (req: Request): Promise<Response> {
     const avgFat = pastMeals?.length ? Math.round(totalFat / 7) : 0;
     const avgFiber = pastMeals?.length ? Math.round(totalFiber / 7) : 0;
 
-    let commonType = 'None';
-    let maxCount = 0;
+    let commonType = 'None', maxCount = 0;
     Object.entries(mealTypes).forEach(([type, count]) => {
-      if (count > maxCount) {
-        maxCount = count;
-        commonType = type;
-      }
+      if (count > maxCount) { maxCount = count; commonType = type; }
     });
 
     const summaryContext = `User's last 7 days stats: Avg Daily Calories: ${avgCals} kcal, Avg Daily Protein: ${avgProtein}g, Avg Daily Carbs: ${avgCarbs}g, Avg Daily Fat: ${avgFat}g, Avg Daily Fiber: ${avgFiber}g. Most common meal type: ${commonType}. Total logged meals in last 7 days: ${pastMeals?.length || 0}.`;
@@ -143,121 +130,134 @@ export default async function (req: Request): Promise<Response> {
 
     const systemInstruction = `You are "Aahar Coach," an empathetic, expert nutrition and fitness coach. Guide the user based on their last 7 days calorie/macro summary and chat history. Keep answers concise, direct, motivational, and actionable (maximum 2-3 paragraphs). Don't give generic medical advice.`;
 
-    const fetchWithRetry = async (url: string, options: any, maxRetries = 2) => {
-      let delay = 1000;
-      for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
-        try {
-          const res = await fetch(url, options);
-          if (res.ok) return res;
-          const errText = await res.text();
-          throw new Error(`API returned status ${res.status}: ${errText}`);
-        } catch (err: any) {
-          if (attempt > maxRetries) {
-            throw err;
-          }
-          console.warn(`Attempt ${attempt} failed: ${err.message}. Retrying in ${delay}ms...`);
-          await new Promise((resolve) => setTimeout(resolve, delay));
-          delay *= 3; // Exponential backoff (1s, 3s)
-        }
-      }
-      throw new Error('Max retries reached');
-    };
+    // ---------- MOCK MODE CHECK ----------
+    const mockHeader = req.headers.get('X-Mock-Response');
+    const mockEnabled = Deno.env.get('DEBUG_MOCK_ENABLED') === 'true';
+    const isMock = !!mockHeader && mockEnabled;
 
-    // 3. CALL AI PROVIDER: try OpenRouter's multi-model routing first, fall back to Gemini
-    const openRouterKey = Deno.env.get('OPENROUTER_API_KEY');
-    const geminiKey = Deno.env.get('GEMINI_API_KEY');
+    const mockReplies: Record<string, string> = {
+      '1': "Welcome! I'm glad you're here. Logging your meals consistently is the single biggest lever for hitting your goals — even imperfect logging beats no logging. What are you hoping to work on first: building muscle, losing fat, or just building the habit of tracking?",
+      '2': `Based on your recent logs, your protein intake could use a boost — most active people benefit from 1.2–2.0g per kg of bodyweight daily. Try adding a protein source to your next meal, like dal, paneer, eggs, or grilled chicken, to help close that gap.`,
+      '3': "Just checking in — how's your energy been today? Consistent meal timing and balanced macros tend to make the biggest difference in how you feel, not just the numbers. Let me know if you'd like help planning your next meal.",
+      '4': "Great momentum this week! Small, sustainable choices compound fast — you're doing the right things. Keep logging, stay consistent with protein, and don't stress over any single meal that's off-plan.",
+    };
 
     let assistantText = '';
     let providerUsed = '';
 
-    if (openRouterKey) {
-      try {
-        const openRouterMessages = [
-          { role: 'system', content: `${systemInstruction}\n\nUser Macro Summary:\n${summaryContext}` },
-          ...history.map((m: any) => ({
-            role: m.role === 'assistant' ? 'assistant' : 'user',
-            content: m.content,
-          })),
-          { role: 'user', content: message },
-        ];
+    if (isMock) {
+      const variantKey = req.headers.get('X-Mock-Variant') || '1';
+      assistantText = mockReplies[variantKey] || mockReplies['1'];
+      providerUsed = 'mock';
+      console.log(`coach-chat: MOCK MODE active, variant ${variantKey}`);
+    } else {
+      const fetchWithRetry = async (url: string, options: any, maxRetries = 1) => {
+        let delay = 1000;
+        for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
+          try {
+            const res = await fetch(url, options);
+            if (res.ok) return res;
+            const errText = await res.text();
+            throw new Error(`API returned status ${res.status}: ${errText}`);
+          } catch (err: any) {
+            if (attempt > maxRetries) throw err;
+            console.warn(`Attempt ${attempt} failed: ${err.message}. Retrying in ${delay}ms...`);
+            await new Promise((resolve) => setTimeout(resolve, delay));
+            delay *= 3;
+          }
+        }
+        throw new Error('Max retries reached');
+      };
 
-        const orPayload = {
-          model: 'google/gemma-4-26b-a4b-it:free',
-          models: ['google/gemma-4-26b-a4b-it:free', 'openai/gpt-oss-20b:free', 'nvidia/nemotron-3-super-120b-a12b:free'],
-          max_tokens: 800,
-          messages: openRouterMessages,
-        };
+      const openRouterKey = Deno.env.get('OPENROUTER_API_KEY');
+      const geminiKey = Deno.env.get('GEMINI_API_KEY');
 
-        // Only 1 retry here — OpenRouter already tries each model in the list internally.
-        // Wrap in a native AbortSignal.timeout of 20 seconds to allow free models enough time under load.
-        let orResponse;
+      // Tier 1: OpenRouter free models (accuracy-tolerant use case, cost-optimize here)
+      if (openRouterKey) {
         try {
-          orResponse = await fetchWithRetry(
+          const openRouterMessages = [
+            { role: 'system', content: `${systemInstruction}\n\nUser Macro Summary:\n${summaryContext}` },
+            ...history.map((m: any) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content })),
+            { role: 'user', content: message },
+          ];
+
+          const orResponse = await fetchWithRetry(
             'https://openrouter.ai/api/v1/chat/completions',
             {
               method: 'POST',
-              headers: {
-                'Authorization': `Bearer ${openRouterKey}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify(orPayload),
+              headers: { 'Authorization': `Bearer ${openRouterKey}`, 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                models: ['meta-llama/llama-3.3-70b-instruct:free', 'nvidia/nemotron-3-ultra:free'],
+                max_tokens: 800,
+                messages: openRouterMessages,
+              }),
               signal: AbortSignal.timeout(27000),
             },
             1
           );
+
+          const orData = await orResponse.json();
+          const orText = orData.choices?.[0]?.message?.content;
+          if (!orText) throw new Error(`OpenRouter returned empty response: ${JSON.stringify(orData)}`);
+
+          assistantText = orText;
+          providerUsed = orData.model ? `openrouter:${orData.model}` : 'openrouter';
+          console.log(`coach-chat served by ${providerUsed}`);
         } catch (orErr: any) {
-          throw new Error(`OpenRouter query failed or timed out: ${orErr.message}`);
+          console.warn(`OpenRouter path failed, falling back to Gemini: ${orErr.message}`);
+        }
+      } else {
+        console.warn('OPENROUTER_API_KEY not configured, going straight to Gemini.');
+      }
+
+      // Tier 2: Gemini fallback
+      if (!assistantText) {
+        if (!geminiKey) {
+          return new Response(
+            JSON.stringify({ error: 'Both OpenRouter and Gemini are unavailable: GEMINI_API_KEY secret is not configured.' }),
+            { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+          );
         }
 
-        const orData = await orResponse.json();
-        const orText = orData.choices?.[0]?.message?.content;
-        if (!orText) throw new Error(`OpenRouter returned empty response: ${JSON.stringify(orData)}`);
+        try {
+          const contents = [
+            { role: 'user', parts: [{ text: `System instruction context:\n${systemInstruction}\n\nUser Macro Summary:\n${summaryContext}` }] },
+            ...history.map((m: any) => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })),
+            { role: 'user', parts: [{ text: message }] },
+          ];
 
-        assistantText = orText;
-        providerUsed = orData.model ? `openrouter:${orData.model}` : 'openrouter';
-        console.log(`coach-chat served by ${providerUsed}`);
-      } catch (orErr: any) {
-        return new Response(
-          JSON.stringify({ error: `OpenRouter failed: ${orErr.message}` }),
-          { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-        );
+          const geminiResponse = await fetchWithRetry(
+            `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent?key=${geminiKey}`,
+            { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ contents }) },
+            1
+          );
+
+          const responseData = await geminiResponse.json();
+          const text = responseData.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (!text) throw new Error(`Gemini returned empty response: ${JSON.stringify(responseData)}`);
+
+          assistantText = text;
+          providerUsed = 'gemini-3.6-flash (fallback)';
+          console.log('coach-chat served by Gemini fallback');
+        } catch (geminiErr: any) {
+          return new Response(
+            JSON.stringify({ error: `Both OpenRouter and Gemini failed. Last error: ${geminiErr.message}` }),
+            { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+          );
+        }
       }
-    } else {
-      return new Response(
-        JSON.stringify({ error: 'OPENROUTER_API_KEY secret is not configured.' }),
-        { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-      );
     }
 
-    // 4. SAVE EXCHANGE TO DATABASE — unchanged from original
     await fetch(`${baseUrl}/api/database/records/coach_messages`, {
       method: 'POST',
-      headers: {
-        'Authorization': authHeader,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify([
-        {
-          user_id: userId,
-          role: 'user',
-          content: message,
-        },
-      ]),
+      headers: { 'Authorization': authHeader, 'Content-Type': 'application/json' },
+      body: JSON.stringify([{ user_id: userId, role: 'user', content: message }]),
     });
 
     const insertReplyRes = await fetch(`${baseUrl}/api/database/records/coach_messages`, {
       method: 'POST',
-      headers: {
-        'Authorization': authHeader,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify([
-        {
-          user_id: userId,
-          role: 'assistant',
-          content: assistantText,
-        },
-      ]),
+      headers: { 'Authorization': authHeader, 'Content-Type': 'application/json' },
+      body: JSON.stringify([{ user_id: userId, role: 'assistant', content: assistantText }]),
     });
 
     if (!insertReplyRes.ok) {
