@@ -122,7 +122,7 @@ export default async function (req: Request): Promise<Response> {
     // 3. RATE LIMITING CHECK (max 20 calls per user per 24 hours)
     const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
     const fetchRecentRes = await fetch(
-      `${baseUrl}/api/database/records/meals?user_id=eq.${userId}&created_at=gte.${oneDayAgo}&select=id`,
+      `${baseUrl}/api/database/records/meals?user_id=eq.${userId}&created_at=gte.${oneDayAgo}&select=id&limit=20`,
       { method: 'GET', headers: { 'Authorization': authHeader } }
     );
 
@@ -197,6 +197,28 @@ export default async function (req: Request): Promise<Response> {
     };
 
     // ---------- shared helpers ----------
+
+    // Runs `fn` over `items` with at most `limit` in flight at once. Used to cap how many
+    // parallel DB round-trips a single request can open against InsForge's connection pool —
+    // stage 2 nutrition lookups were previously fired via Promise.all with no bound, so a
+    // 6-item meal could open ~6 concurrent DB call chains from one request alone.
+    const mapWithConcurrency = async <T, R>(
+      items: T[],
+      limit: number,
+      fn: (item: T, index: number) => Promise<R>
+    ): Promise<R[]> => {
+      const results: R[] = new Array(items.length);
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < items.length) {
+          const idx = cursor++;
+          results[idx] = await fn(items[idx], idx);
+        }
+      };
+      const workerCount = Math.min(limit, items.length) || 1;
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      return results;
+    };
 
     const fetchWithRetry = async (url: string, options: any, maxRetries = 1) => {
       let delay = 1000;
@@ -300,7 +322,7 @@ export default async function (req: Request): Promise<Response> {
       };
       const res = await fetchWithRetry(
         `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent?key=${geminiKey}`,
-        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) },
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(27000) },
         1
       );
       const data = await res.json();
@@ -314,7 +336,7 @@ export default async function (req: Request): Promise<Response> {
       const payload = { contents: [{ parts: [{ text: prompt }] }] };
       const res = await fetchWithRetry(
         `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent?key=${geminiKey}`,
-        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) },
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(27000) },
         1
       );
       const data = await res.json();
@@ -540,8 +562,7 @@ Schema:
         return parsed;
       };
 
-      resolvedItems = await Promise.all(
-        stage1Result.items.map(async (item: any) => {
+      resolvedItems = await mapWithConcurrency(stage1Result.items, 2, async (item: any) => {
           const canonicalName = await lookupCanonical(item.food_name);
           const grams = Number(item.estimated_grams) || 0;
 
@@ -571,8 +592,7 @@ Schema:
             fat: Math.round(per100g.fat_per_100g * scale * 10) / 10,
             fiber: Math.round(per100g.fiber_per_100g * scale * 10) / 10,
           };
-        })
-      );
+      });
 
       console.log(`analyze-meal: Stage 1 via ${stage1Provider}, Stage 2 cache hits: ${cacheHits}, misses: ${cacheMisses}`);
     }
