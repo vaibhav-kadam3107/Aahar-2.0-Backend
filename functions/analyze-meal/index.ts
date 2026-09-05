@@ -88,7 +88,7 @@ interface MealRecord {
 interface MealRepository {
   findByIdempotencyKey(key: string): Promise<MealRecord | null>;
   getFoodItems(mealId: string): Promise<any[]>;
-  countRecentByUser(userId: string, sinceIso: string): Promise<number>;
+  countRecentByUser(userId: string, sinceIso: string, limit: number): Promise<number>;
   insert(input: Record<string, any>): Promise<MealRecord>;
   insertItems(items: Record<string, any>[]): Promise<void>;
   deleteById(id: string): Promise<void>;
@@ -150,6 +150,16 @@ function extractJson(raw: string): any {
 
 function normalizeFoodName(name: string): string {
   return name.trim().toLowerCase().replace(/\s+/g, '_');
+}
+
+// Keep the production safeguard by default, while allowing a development
+// deployment to raise or disable the limit without changing source code.
+// A value of 0 means unlimited. Invalid or negative values fall back to 20.
+function getDailyAnalysisLimit(rawValue: string | undefined): number {
+  if (rawValue === undefined || rawValue.trim() === '') return 20;
+
+  const parsed = Number(rawValue);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : 20;
 }
 
 function uint8ToBase64(arr: Uint8Array): string {
@@ -427,9 +437,9 @@ function createInsForgeMealRepository(baseUrl: string, authHeader: string): Meal
       return res.ok ? await res.json() : [];
     },
 
-    async countRecentByUser(userId: string, sinceIso: string) {
+    async countRecentByUser(userId: string, sinceIso: string, limit: number) {
       const res = await fetch(
-        `${baseUrl}/api/database/records/meals?user_id=eq.${encodeURIComponent(userId)}&created_at=gte.${encodeURIComponent(sinceIso)}&select=id&limit=20`,
+        `${baseUrl}/api/database/records/meals?user_id=eq.${encodeURIComponent(userId)}&created_at=gte.${encodeURIComponent(sinceIso)}&select=id&limit=${limit}`,
         { method: 'GET', headers }
       );
       if (!res.ok) {
@@ -752,11 +762,20 @@ export default async function (req: Request): Promise<Response> {
       return jsonResponse({ meal: existingMeal, food_items: foodItems, imageUrl, is_duplicate: true }, 200, corsHeaders);
     }
 
-    // 3. Rate limiting (max 20 calls per user per 24 hours)
-    const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    const recentCount = await mealRepo.countRecentByUser(userId, oneDayAgo);
-    if (recentCount >= 20) {
-      return jsonResponse({ error: 'Daily limit of 20 meal analysis calls reached.' }, 429, corsHeaders);
+    // 3. Rate limiting. Production defaults to 20 calls per user per rolling
+    // 24 hours. Test deployments can set MEAL_ANALYSIS_DAILY_LIMIT=0 to turn
+    // the limit off, or use a larger positive number such as 200.
+    const dailyAnalysisLimit = getDailyAnalysisLimit(Deno.env.get('MEAL_ANALYSIS_DAILY_LIMIT'));
+    if (dailyAnalysisLimit > 0) {
+      const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+      const recentCount = await mealRepo.countRecentByUser(userId, oneDayAgo, dailyAnalysisLimit);
+      if (recentCount >= dailyAnalysisLimit) {
+        return jsonResponse(
+          { error: `Daily limit of ${dailyAnalysisLimit} meal analysis calls reached.` },
+          429,
+          corsHeaders
+        );
+      }
     }
 
     // 4. Signed download URL for the image

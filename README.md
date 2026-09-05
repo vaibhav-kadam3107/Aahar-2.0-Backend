@@ -36,7 +36,7 @@ Deployed two serverless edge functions inside InsForge running on Deno:
 1.  **`analyze-meal`**:
     *   Verifies user session authenticity via `/api/auth/sessions/current` using the forwarded token.
     *   Enforces an **idempotency check** against the database using `idempotency_key` (if matched, returns the existing meal and food breakdown immediately, preventing duplicate API calls).
-    *   Enforces a **rate-limiting guard** limiting users to a maximum of 20 meal analysis requests per 24 hours.
+    *   Enforces a configurable **rate-limiting guard**. It defaults to 20 meal analysis requests per user per rolling 24 hours. Set the edge-function environment variable `MEAL_ANALYSIS_DAILY_LIMIT=0` in a test deployment for unlimited requests, or set it to a larger positive integer such as `200`. Keep the variable unset in production to retain the safe default.
     *   Downloads the uploaded image, checks that it is under **2MB**, encodes it in base64, and prompts `gemini-3.6-flash` (our primary active model) with a structured prompt.
     *   Validates the structured JSON returned by Gemini, performs an atomic database insert into `meals` and `meal_food_items` using direct REST calls with `Prefer: return=representation` headers, and returns the parsed result with the signed image URL.
     *   Includes exponential backoff (1s then 3s, max 2 retries) on transient Gemini failures.
@@ -192,4 +192,18 @@ If function files under `functions/` are modified, redeploy them via the CLI:
 npx @insforge/cli functions deploy analyze-meal --file ./functions/analyze-meal/index.ts --name "Analyze Meal" --description "Analyze food images for macros using Gemini"
 
 npx @insforge/cli functions deploy coach-chat --file ./functions/coach-chat/index.ts --name "Coach Chat" --description "AI nutrition and macro coach using Gemini"
+```
+
+For repeated meal-analysis testing, configure the `analyze-meal` deployment with
+`MEAL_ANALYSIS_DAILY_LIMIT=0`. This disables only the application-level daily
+limit; authentication, RLS, image upload, AI analysis, and database persistence
+still run normally. Remove the variable (or set it to `20`) before using the
+deployment as production.
+
+```bash
+# Add the setting the first time (use `secrets update` if it already exists).
+npx @insforge/cli secrets add MEAL_ANALYSIS_DAILY_LIMIT 0
+
+# Redeploy the function after changing its source.
+npx @insforge/cli functions deploy analyze-meal --file ./functions/analyze-meal/index.ts --name "Analyze Meal" --description "Analyze food images for macros using AI"
 ```
